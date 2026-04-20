@@ -1,0 +1,42 @@
+module(name = "signo", version = "0.1.0")
+
+bazel_dep(name = "rules_cc", version = "0.2.17")
+bazel_dep(name = "hermetic_cc_toolchain", version = "4.1.0")
+bazel_dep(name = "rules_foreign_cc", version = "0.15.1")
+
+# Override: BCR release tarball is missing toolchains/ directory (packaging bug).
+# Use GitHub source archive which has the complete directory layout.
+archive_override(
+    module_name = "rules_foreign_cc",
+    urls = ["https://github.com/bazel-contrib/rules_foreign_cc/archive/refs/tags/0.15.1.tar.gz"],
+    strip_prefix = "rules_foreign_cc-0.15.1",
+    integrity = "sha256-MnWXKJE8N2ukWwEWhptxtoscLr+PK897QSIrwHt3PXM=",
+)
+
+bazel_dep(name = "platforms", version = "1.0.0")
+
+# Zig hermetic C/C++ toolchain — cross-compile only
+# Native builds use system compiler for access to X11/GL system headers
+toolchains = use_extension("@hermetic_cc_toolchain//toolchain:ext.bzl", "toolchains")
+use_repo(toolchains, "zig_sdk")
+
+register_toolchains(
+    "@zig_sdk//toolchain:windows_amd64",
+)
+
+# Raylib source (built via cmake rule)
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "raylib_src",
+    urls = ["https://github.com/raysan5/raylib/archive/refs/tags/5.5.tar.gz"],
+    strip_prefix = "raylib-5.5",
+    build_file = "//third_party:raylib.BUILD",
+)
+
+http_archive(
+    name = "ffmpeg_src",
+    urls = ["https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz"],
+    strip_prefix = "ffmpeg-7.1.1",
+    build_file = "//third_party:ffmpeg.BUILD",
+)

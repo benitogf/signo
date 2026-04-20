@@ -1,0 +1,11 @@
+# Bazel
+/bazel-*
+MODULE.bazel.lock
+
+# Build output
+*.exe
+/signo
+/signo_bin
+
+# Runtime output
+frames.csv

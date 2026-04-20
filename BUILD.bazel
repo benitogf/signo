@@ -1,0 +1,250 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("@rules_foreign_cc//foreign_cc:defs.bzl", "cmake", "configure_make")
+
+cmake(
+    name = "raylib",
+    lib_source = "@raylib_src//:all_srcs",
+    cache_entries = {
+        "BUILD_EXAMPLES": "OFF",
+        "BUILD_GAMES": "OFF",
+        "BUILD_SHARED_LIBS": "OFF",
+        "CMAKE_BUILD_TYPE": "Release",
+        "OPENGL_VERSION": "3.3",
+        "PLATFORM": "Desktop",
+        "WITH_PIC": "ON",
+    },
+    out_static_libs = ["libraylib.a"],
+)
+
+configure_make(
+    name = "ffmpeg",
+    lib_source = "@ffmpeg_src//:all_srcs",
+    configure_command = "configure",
+    args = ["-j8"],
+    configure_options = [
+        "--disable-programs",
+        "--disable-doc",
+        "--disable-network",
+        "--disable-debug",
+        "--enable-static",
+        "--disable-shared",
+        "--enable-pic",
+        "--enable-gpl",
+        "--enable-nonfree",
+        "--disable-autodetect",
+        "--disable-encoders",
+        "--disable-muxers",
+        "--disable-devices",
+        "--disable-filters",
+        "--enable-filter=scale",
+        "--enable-filter=aresample",
+        "--enable-decoder=h264",
+        "--enable-decoder=hevc",
+        "--enable-decoder=vp8",
+        "--enable-decoder=vp9",
+        "--enable-decoder=av1",
+        "--enable-decoder=mpeg4",
+        "--enable-decoder=mpeg2video",
+        "--enable-decoder=mjpeg",
+        "--enable-decoder=png",
+        "--enable-decoder=rawvideo",
+        "--enable-decoder=prores",
+        "--enable-decoder=dnxhd",
+        "--enable-decoder=ffv1",
+        "--enable-decoder=flv",
+        "--enable-decoder=theora",
+        "--enable-decoder=wmv3",
+        "--enable-decoder=aac",
+        "--enable-decoder=mp3",
+        "--enable-decoder=opus",
+        "--enable-decoder=vorbis",
+        "--enable-decoder=flac",
+        "--enable-decoder=pcm_s16le",
+        "--enable-decoder=pcm_s24le",
+        "--enable-decoder=pcm_f32le",
+        "--enable-demuxer=mov",
+        "--enable-demuxer=matroska",
+        "--enable-demuxer=avi",
+        "--enable-demuxer=mpegts",
+        "--enable-demuxer=mpegvideo",
+        "--enable-demuxer=flv",
+        "--enable-demuxer=ogg",
+        "--enable-demuxer=wav",
+        "--enable-demuxer=rawvideo",
+        "--enable-demuxer=image2",
+        "--enable-protocol=file",
+        "--enable-swscale",
+        "--enable-swresample",
+        "--extra-cflags=-fPIC",
+    ],
+    out_static_libs = [
+        "libavformat.a",
+        "libavcodec.a",
+        "libswscale.a",
+        "libswresample.a",
+        "libavutil.a",
+    ],
+    out_include_dir = "include",
+)
+
+# Generate icon_data.h from icon.png (RGBA pixel array for runtime window icon)
+genrule(
+    name = "gen_icon_header",
+    srcs = ["icon.png"],
+    outs = ["icon_data.h"],
+    cmd = """python3 -c '
+import sys
+from PIL import Image
+img = Image.open(sys.argv[1]).resize((32, 32)).convert("RGBA")
+px = list(img.getdata())
+with open(sys.argv[2], "w") as f:
+    f.write("#pragma once\\n#define ICON_WIDTH 32\\n#define ICON_HEIGHT 32\\n")
+    f.write("static const unsigned char ICON_RGBA[] = {\\n")
+    for i, (r, g, b, a) in enumerate(px):
+        if i % 8 == 0:
+            f.write("    ")
+        f.write("0x%02x,0x%02x,0x%02x,0x%02x," % (r, g, b, a))
+        if i % 8 == 7 or i == len(px) - 1:
+            f.write("\\n")
+    f.write("};\\n")
+' $(location icon.png) $@""",
+    local = True,
+)
+
+cc_binary(
+    name = "signo",
+    srcs = ["main.cpp", "decoder.h", "frame_ring.h", ":gen_icon_header"],
+    data = ["shaders/yuv420.vs", "shaders/yuv420.fs"],
+    deps = [":raylib", ":ffmpeg"],
+    copts = ["-std=c++17", "-O2"],
+    linkopts = select({
+        "@platforms//os:linux": [
+            "-lm",
+            "-lpthread",
+            "-ldl",
+            "-lGL",
+            "-lX11",
+            "-lXrandr",
+            "-lXi",
+            "-lXinerama",
+            "-lXcursor",
+            "-lXfixes",
+            "-lz",
+            "-lbz2",
+        ],
+        "@platforms//os:windows": [
+            "-lgdi32",
+            "-lwinmm",
+            "-lopengl32",
+            "-lbcrypt",
+            "-lsecur32",
+            "-lws2_32",
+        ],
+        "//conditions:default": ["-lm", "-lpthread", "-ldl", "-lz"],
+    }),
+)
+
+# Windows cross-compilation via Zig (bypasses cmake — rules_foreign_cc cmake
+# cannot cross-compile because it tries to run make.exe on Linux).
+# Compiles raylib + FFmpeg from source directly with Zig targeting x86_64-windows-gnu.
+genrule(
+    name = "signo_windows",
+    srcs = ["main.cpp", "decoder.h", "frame_ring.h", "icon.png",
+            "shaders/yuv420.vs", "shaders/yuv420.fs"],
+    outs = ["signo.exe"],
+    cmd = """
+        set -e
+        export PATH=/usr/local/zig:$$PATH
+        export HOME=/tmp
+        WORK=$$(mktemp -d)
+        SAMPLE_DIR=$$(dirname $$(readlink -f $(location main.cpp)))
+
+        # ── Locate cached sources ──
+        RAYLIB_SRC=$$(find /root/.cache/bazel -path "*/+http_archive+raylib_src/src/rcore.c" | head -1 | xargs dirname)
+        if [ -z "$$RAYLIB_SRC" ]; then echo "ERROR: raylib source not in Bazel cache. Run 'bazel build //:signo' first." >&2; exit 1; fi
+        FFMPEG_SRC=$$(find /root/.cache/bazel -path "*/external/+http_archive+ffmpeg_src/configure" ! -path "*/sandbox/*" | head -1 | xargs dirname)
+        if [ -z "$$FFMPEG_SRC" ]; then echo "ERROR: ffmpeg source not in Bazel cache." >&2; exit 1; fi
+
+        # ── Build raylib with zig ──
+        for f in rcore rshapes rtextures rtext rmodels utils raudio rglfw; do
+            zig cc -target x86_64-windows-gnu -c -O2 \
+                -DPLATFORM_DESKTOP -DGRAPHICS_API_OPENGL_33 \
+                -I$$RAYLIB_SRC -I$$RAYLIB_SRC/external/glfw/include \
+                -o $$WORK/$${f}.o $$RAYLIB_SRC/$${f}.c
+        done
+        zig ar rcs $$WORK/libraylib.a $$WORK/rcore.o $$WORK/rshapes.o $$WORK/rtextures.o \
+            $$WORK/rtext.o $$WORK/rmodels.o $$WORK/utils.o $$WORK/raudio.o $$WORK/rglfw.o
+
+        # ── Build FFmpeg with mingw-gcc (autotools + zig cross-compile is fragile) ──
+        FFMPEG_WORK=$$WORK/ffmpeg_build
+        FFMPEG_OBJ=$$WORK/ffmpeg_obj
+        mkdir -p $$FFMPEG_WORK $$FFMPEG_OBJ
+        cd $$FFMPEG_OBJ
+        $$FFMPEG_SRC/configure \
+            --prefix=$$FFMPEG_WORK \
+            --arch=x86_64 --target-os=mingw32 \
+            --cross-prefix=x86_64-w64-mingw32- \
+            --enable-cross-compile \
+            --disable-programs --disable-doc --disable-network --disable-debug \
+            --enable-static --disable-shared --enable-pic \
+            --disable-autodetect \
+            --disable-encoders --disable-muxers --disable-devices --disable-filters \
+            --enable-filter=scale --enable-filter=aresample \
+            --disable-pthreads --enable-w32threads \
+            --disable-zlib --disable-bzlib \
+            --enable-decoder=h264 --enable-decoder=hevc \
+            --enable-decoder=vp8 --enable-decoder=vp9 --enable-decoder=av1 \
+            --enable-decoder=mpeg4 --enable-decoder=mpeg2video \
+            --enable-decoder=mjpeg --enable-decoder=rawvideo \
+            --enable-decoder=prores --enable-decoder=dnxhd --enable-decoder=ffv1 \
+            --enable-decoder=flv --enable-decoder=theora --enable-decoder=wmv3 \
+            --enable-decoder=aac --enable-decoder=mp3 --enable-decoder=opus \
+            --enable-decoder=vorbis --enable-decoder=flac \
+            --enable-decoder=pcm_s16le --enable-decoder=pcm_s24le --enable-decoder=pcm_f32le \
+            --enable-demuxer=mov --enable-demuxer=matroska --enable-demuxer=avi \
+            --enable-demuxer=mpegts --enable-demuxer=mpegvideo --enable-demuxer=flv \
+            --enable-demuxer=ogg --enable-demuxer=wav --enable-demuxer=rawvideo \
+            --enable-demuxer=image2 \
+            --enable-protocol=file --enable-swscale --enable-swresample \
+            --extra-cflags="-fPIC -O2" 2>&1 | tail -5
+        make -j$$(nproc) 2>&1 | tail -5
+        make install 2>&1 | tail -5
+        cd -
+
+        # ── Generate icon header ──
+        python3 -c '
+import sys
+from PIL import Image
+img = Image.open(sys.argv[1]).resize((32, 32)).convert("RGBA")
+px = list(img.getdata())
+with open(sys.argv[2], "w") as f:
+    f.write("#pragma once\\n#define ICON_WIDTH 32\\n#define ICON_HEIGHT 32\\n")
+    f.write("static const unsigned char ICON_RGBA[] = {\\n")
+    for i, (r, g, b, a) in enumerate(px):
+        if i % 8 == 0:
+            f.write("    ")
+        f.write("0x%02x,0x%02x,0x%02x,0x%02x," % (r, g, b, a))
+        if i % 8 == 7 or i == len(px) - 1:
+            f.write("\\n")
+    f.write("};\\n")
+' $$SAMPLE_DIR/icon.png $$WORK/icon_data.h
+
+        # ── Generate icon.ico and compile Windows resource ──
+        convert $$SAMPLE_DIR/icon.png -define icon:auto-resize=16,32,48 $$WORK/icon.ico
+        echo '1 ICON "icon.ico"' > $$WORK/icon.rc
+        x86_64-w64-mingw32-windres $$WORK/icon.rc $$WORK/icon.o
+
+        # ── Link final binary with zig ──
+        zig c++ -target x86_64-windows-gnu -O2 -std=c++17 \
+            -I$$RAYLIB_SRC -I$$WORK -I$$FFMPEG_WORK/include \
+            -o $$PWD/$@ $(location main.cpp) \
+            -L$$WORK -lraylib \
+            -L$$FFMPEG_WORK/lib -lavformat -lavcodec -lswscale -lswresample -lavutil \
+            -lgdi32 -lwinmm -lopengl32 -lbcrypt -lsecur32 -lws2_32 \
+            $$WORK/icon.o \
+            -Wl,--subsystem,windows
+        rm -rf $$WORK
+    """,
+    local = True,
+    executable = True,
+)
